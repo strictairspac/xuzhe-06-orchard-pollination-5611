@@ -1,39 +1,55 @@
-import type { Finding, Item, Parameters, Result } from '../core/types'
+import type { Claim, Finding, Item, Parameters, Result } from '../core/types'
 
 function coordinateDistance(a: Item, b: Item): number {
   return Math.hypot(Number(a.values.x) - Number(b.values.x), Number(a.values.y) - Number(b.values.y))
 }
 
-function overlappingDays(a: Item, b: Item): number {
+export function overlappingDays(a: Item, b: Item): number {
   const first = Math.max(Number(a.values.open), Number(b.values.open))
   const last = Math.min(Number(a.values.close), Number(b.values.close))
   return Math.max(0, last - first + 1)
 }
 
-export function evaluate(items: Item[], p: Parameters): Result {
+/**
+ * 已交底的点退出候选池，同时按交底时冻结的资料充当供粉株。
+ * 之后的记录修改不再回溯改变这份冻结资料。
+ */
+export function splitClaims(items: Item[], claims: Claim[]) {
+  const claimed = new Set(claims.map(claim => claim.candidateId))
+  const donors: Item[] = claims.map(claim => ({ ...claim.item, values: { ...claim.item.values, role: '现有供粉' } }))
+  return {
+    claimed,
+    pool: items.filter(item => !claimed.has(item.id)),
+    donors,
+  }
+}
+
+export function evaluate(items: Item[], p: Parameters, claims: Claim[] = []): Result {
+  const { pool, donors } = splitClaims(items, claims)
   const radius = Number(p.distance)
   const minimum = Number(p.overlap)
   const allowTrial = p.mode === '单株试种'
-  const invalid = items.filter(item => !(Number(item.values.close) >= Number(item.values.open)))
-  const valid = items.filter(item => !invalid.includes(item))
+  const invalid = pool.filter(item => !(Number(item.values.close) >= Number(item.values.open)))
+  const valid = pool.filter(item => !invalid.includes(item))
   const targets = valid.filter(item => item.values.role === '需授粉')
-  const established = valid.filter(item => item.values.role === '现有供粉')
+  const established = [...valid.filter(item => item.values.role === '现有供粉'), ...donors]
   const matches = (target: Item, donor: Item) => target.values.family !== donor.values.family
     && coordinateDistance(target, donor) <= radius
     && overlappingDays(target, donor) >= minimum
-  const planFor = (donors: Item[]) => targets.map(target => ({
-    target, neighbors: donors.filter(donor => matches(target, donor))
+  const planFor = (extraDonors: Item[]) => targets.map(target => ({
+    target, neighbors: [...established, ...extraDonors].filter(donor => matches(target, donor))
       .sort((left, right) => coordinateDistance(target, left) - coordinateDistance(target, right) || left.id.localeCompare(right.id)),
   }))
-  const before = planFor(established)
+  const before = planFor([])
   const beforeCount = before.filter(row => row.neighbors.length).length
   const candidates = valid.filter(item => item.values.role === '候选试种').map(candidate => ({
     candidate, gains: before.filter(row => !row.neighbors.length && matches(row.target, candidate)).length,
   })).sort((left, right) => right.gains - left.gains || left.candidate.id.localeCompare(right.candidate.id))
   const best = candidates[0]
   const winner = allowTrial && best && best.gains > 0 ? best : undefined
-  const plan = winner ? planFor([...established, winner.candidate]) : before
+  const plan = winner ? planFor([winner.candidate]) : before
   const coverage = plan.filter(row => row.neighbors.length).length
+  const covered = plan.filter(row => row.neighbors.length).map(row => row.target.id)
   const findings: Finding[] = [
     ...plan.map(({ target, neighbors }): Finding => {
       const donor = neighbors[0]
@@ -67,5 +83,25 @@ export function evaluate(items: Item[], p: Parameters): Result {
       title: '每列可用供粉邻株', unit: '株', variant: 'bars',
       marks: plan.map(({ target, neighbors }) => ({ label: target.name, value: neighbors.length, group: String(target.values.family) })),
     },
+    outcome: { winnerId: winner?.candidate.id, winnerName: winner?.candidate.name, covered },
   }
+}
+
+/** 给定草案候选点，算出它当前还能覆盖哪些苗列。 */
+export function coverageWithCandidate(items: Item[], p: Parameters, claims: Claim[], candidate: Item) {
+  const { pool, donors } = splitClaims(items, claims)
+  const valid = pool.filter(item => Number(item.values.close) >= Number(item.values.open))
+  const targets = valid.filter(item => item.values.role === '需授粉')
+  const established = [...valid.filter(item => item.values.role === '现有供粉'), ...donors]
+  const covered = targets.filter(target => target.values.family !== candidate.values.family
+    && coordinateDistance(target, candidate) <= Number(p.distance)
+    && overlappingDays(target, candidate) >= Number(p.overlap)).map(target => target.id)
+  // 现有供粉株本身仍能单独覆盖的苗列也要保留
+  for (const target of targets) {
+    if (covered.includes(target.id)) continue
+    if (established.some(donor => donor.values.family !== target.values.family
+      && coordinateDistance(target, donor) <= Number(p.distance)
+      && overlappingDays(target, donor) >= Number(p.overlap))) covered.push(target.id)
+  }
+  return covered
 }

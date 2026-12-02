@@ -2,13 +2,21 @@ import { meta } from './workspace'
 import type { State } from './types'
 
 const key = meta.slug + ':workspace:v1'
+export const storageKey = key
 
 export function readState(): State | undefined {
   try {
     const data = JSON.parse(localStorage.getItem(key) ?? 'null')
     if (!data || !Array.isArray(data.items) || !Array.isArray(data.runs) || !Array.isArray(data.handoffs)) return
     if (!['operator', 'reviewer', 'reader'].includes(data.role)) return
-    return data
+    return {
+      items: data.items,
+      runs: data.runs,
+      handoffs: data.handoffs.map((handoff: State['handoffs'][number]) => ({ ...handoff, status: handoff.status ?? 'signed' })),
+      drafts: Array.isArray(data.drafts) ? data.drafts : [],
+      claims: Array.isArray(data.claims) ? data.claims : [],
+      role: data.role,
+    }
   } catch {
     return undefined
   }
